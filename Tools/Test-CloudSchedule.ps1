@@ -148,22 +148,106 @@ try {
     $guide = $guideBuilder.Invoke($null, @($schedule.PSObject.BaseObject, 'test@example.com', 'Internal', 'External', $true))
     Assert-Equal ($guide -match 'runs every day at the earliest configured workday end time') $true 'Manual guide matches recurrence'
 
-    # Verify PowerAutomateService embedded script syntax and batch/progress helpers.
+    # Verify PowerAutomateService embedded script syntax, command resolution, and batch/progress helpers.
+    $paManifest = Import-PowerShellDataFile (Join-Path $PSScriptRoot '..\Modules\Microsoft.PowerApps.PowerShell\1.0.45\Microsoft.PowerApps.PowerShell.psd1')
+    $paExportedCommands = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($fn in $paManifest.FunctionsToExport) { $null = $paExportedCommands.Add($fn) }
+
+    function Assert-EmbeddedScriptCommandsResolved($Ast, [string]$ScriptLabel) {
+        $defined = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+            ForEach-Object { $null = $defined.Add($_.Name) }
+        $cmds = $Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) |
+            ForEach-Object { $_.GetCommandName() } | Where-Object { $_ } | Sort-Object -Unique
+        $unresolved = @()
+        foreach ($c in $cmds) {
+            if ($defined.Contains($c) -or $paExportedCommands.Contains($c)) { continue }
+            if (Get-Command $c -ErrorAction SilentlyContinue) { continue }
+            $unresolved += $c
+        }
+        Assert-Equal ($unresolved -join ',') '' "$ScriptLabel unresolved commands"
+    }
+
     $buildScriptMethod = [OofManager.Wpf.Services.PowerAutomateService].GetMethod('BuildScript', [Reflection.BindingFlags]'NonPublic,Static')
     $paScript = [string]$buildScriptMethod.Invoke($null, @())
     $tokens = $null
     $parseErrors = $null
-    $null = [System.Management.Automation.Language.Parser]::ParseInput($paScript, [ref]$tokens, [ref]$parseErrors)
+    $paAst = [System.Management.Automation.Language.Parser]::ParseInput($paScript, [ref]$tokens, [ref]$parseErrors)
     Assert-Equal $parseErrors.Count 0 'PowerAutomateService.BuildScript PowerShell syntax'
+    Assert-EmbeddedScriptCommandsResolved $paAst 'PowerAutomateService.BuildScript'
 
     $buildImportScriptMethod = [OofManager.Wpf.Services.PowerAutomateService].GetMethod('BuildImportScript', [Reflection.BindingFlags]'NonPublic,Static')
     $paImportScript = [string]$buildImportScriptMethod.Invoke($null, @())
     $importTokens = $null
     $importParseErrors = $null
-    $null = [System.Management.Automation.Language.Parser]::ParseInput($paImportScript, [ref]$importTokens, [ref]$importParseErrors)
+    $paImportAst = [System.Management.Automation.Language.Parser]::ParseInput($paImportScript, [ref]$importTokens, [ref]$importParseErrors)
     Assert-Equal $importParseErrors.Count 0 'PowerAutomateService.BuildImportScript PowerShell syntax'
+    Assert-EmbeddedScriptCommandsResolved $paImportAst 'PowerAutomateService.BuildImportScript'
     Assert-Equal ($paImportScript.Contains("'--publish-changes'")) $false 'BuildImportScript omits --publish-changes'
     Assert-Equal ($paImportScript.Contains("'--activate-plugins'")) $false 'BuildImportScript omits --activate-plugins'
+
+    # Execute the script's Resolve-FlowEnvironment and Read-HttpErrorDetail helpers in isolation.
+    $resolveFnAst = $paAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Resolve-FlowEnvironment' }, $true) | Select-Object -First 1
+    Assert-Equal ($resolveFnAst -ne $null) $true 'BuildScript defines Resolve-FlowEnvironment'
+    $resolveTest = [scriptblock]::Create($resolveFnAst.Extent.Text + "`r`n" + @'
+$savedSession = $global:currentSession
+try {
+    $global:currentSession = @{ selectedEnvironment = 'env-session' }
+    $r1 = Resolve-FlowEnvironment 'env-explicit'
+    $r2 = Resolve-FlowEnvironment ''
+    $global:currentSession = $null
+    $r3 = Resolve-FlowEnvironment $null
+    return @($r1, $r2, $r3)
+} finally {
+    $global:currentSession = $savedSession
+}
+'@).Invoke()
+    Assert-Equal ($resolveTest -join '|') 'env-explicit|env-session|~default' 'Resolve-FlowEnvironment resolution order'
+
+    $errFnAst = $paAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Read-HttpErrorDetail' }, $true) | Select-Object -First 1
+    Assert-Equal ($errFnAst -ne $null) $true 'BuildScript defines Read-HttpErrorDetail'
+    $tcp = [System.Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $tcp.Start(); $testPort = $tcp.LocalEndpoint.Port; $tcp.Stop()
+    $listener = New-Object System.Net.HttpListener
+    $listener.Prefixes.Add("http://127.0.0.1:$testPort/")
+    $listener.Start()
+    try {
+        . ([scriptblock]::Create($errFnAst.Extent.Text))
+        $req400 = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:$testPort/start")
+        $req400.Method = 'POST'; $req400.ContentLength = 0
+        $t400 = $req400.GetResponseAsync()
+        $ctx400 = $listener.GetContext()
+        $ctx400.Response.StatusCode = 400
+        $b400 = [Text.Encoding]::UTF8.GetBytes('{"error":{"code":"ConnectionNotFound","message":"Unbound connection"}}')
+        $ctx400.Response.ContentLength64 = $b400.Length
+        $ctx400.Response.OutputStream.Write($b400, 0, $b400.Length)
+        $ctx400.Response.Close()
+        $err400 = $null
+        try { $null = $t400.GetAwaiter().GetResult() } catch {
+            $ex = $_.Exception; if ($ex.InnerException) { $ex = $ex.InnerException }
+            $err400 = Read-HttpErrorDetail $ex
+        }
+        Assert-Equal $err400.IsConnectionError $true 'HTTP 400 connection error detected'
+        Assert-Equal ($err400.Message -like '*ConnectionNotFound*') $true 'HTTP 400 error body preserved'
+
+        $req500 = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:$testPort/start")
+        $req500.Method = 'POST'; $req500.ContentLength = 0
+        $t500 = $req500.GetResponseAsync()
+        $ctx500 = $listener.GetContext()
+        $ctx500.Response.StatusCode = 500
+        $b500 = [Text.Encoding]::UTF8.GetBytes('{"error":{"code":"InternalError"}}')
+        $ctx500.Response.ContentLength64 = $b500.Length
+        $ctx500.Response.OutputStream.Write($b500, 0, $b500.Length)
+        $ctx500.Response.Close()
+        $err500 = $null
+        try { $null = $t500.GetAwaiter().GetResult() } catch {
+            $ex = $_.Exception; if ($ex.InnerException) { $ex = $ex.InnerException }
+            $err500 = Read-HttpErrorDetail $ex
+        }
+        Assert-Equal $err500.IsConnectionError $false 'HTTP 500 is not misclassified as connection error'
+    } finally {
+        $listener.Stop(); $listener.Close()
+    }
 
     $parseImportMethod = [OofManager.Wpf.Services.PowerAutomateService].GetMethod('ParseImportResult', [Reflection.BindingFlags]'NonPublic,Static')
     $importResultJson = @{

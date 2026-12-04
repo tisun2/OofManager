@@ -1899,9 +1899,46 @@ try {
         return $result
     }
 
+    function Resolve-FlowEnvironment([string]$overrideId) {
+        if (-not [string]::IsNullOrWhiteSpace($overrideId)) { return $overrideId }
+        if ($global:currentSession -and $global:currentSession.selectedEnvironment) { return [string]$global:currentSession.selectedEnvironment }
+        return '~default'
+    }
+
+    function Read-HttpErrorDetail($ex) {
+        $detail = $ex.Message
+        $statusCode = 0
+        $errBody = ''
+        if ($ex -is [System.Net.WebException] -and $ex.Response) {
+            try {
+                if ($ex.Response -is [System.Net.HttpWebResponse]) {
+                    $statusCode = [int]$ex.Response.StatusCode
+                }
+                $errStream = $ex.Response.GetResponseStream()
+                if ($errStream) {
+                    $errReader = New-Object System.IO.StreamReader($errStream)
+                    try {
+                        $errBody = $errReader.ReadToEnd()
+                        if (-not [string]::IsNullOrWhiteSpace($errBody)) {
+                            $detail = ""$detail ($errBody)""
+                        }
+                    } finally { $errReader.Dispose() }
+                }
+            } catch {} finally {
+                try { $ex.Response.Dispose() } catch {}
+            }
+        }
+        $isConnErr = ($statusCode -eq 400) -and ($errBody -match 'Connection|Consent|OAuth|Authorization')
+        return [pscustomobject]@{
+            Message           = $detail
+            IsConnectionError = $isConnErr
+        }
+    }
+
     function Invoke-FlowsToggleParallel([object[]]$flowsToToggle, [bool]$desiredEnabled) {
         $errorsByName = @{}
-        if (-not $flowsToToggle -or $flowsToToggle.Count -eq 0) { return $errorsByName }
+        $connErrorsByName = @{}
+        if (-not $flowsToToggle -or $flowsToToggle.Count -eq 0) { return [pscustomobject]@{ Errors = $errorsByName; ConnectionErrors = $connErrorsByName } }
         $actionSegment = if ($desiredEnabled) { 'start' } else { 'stop' }
         $targetCmd = if ($desiredEnabled) { 'Enable-Flow' } else { 'Disable-Flow' }
         $flowEndpoint = if ($global:currentSession -and $global:currentSession.flowEndpoint) { [string]$global:currentSession.flowEndpoint } else { 'api.flow.microsoft.com' }
@@ -1922,7 +1959,7 @@ try {
                     $errorsByName[[string]$f.DisplayName] = $_.Exception.Message
                 }
             }
-            return $errorsByName
+            return [pscustomobject]@{ Errors = $errorsByName; ConnectionErrors = $connErrorsByName }
         }
 
         $authHeader = if ($token -like 'Bearer *') { [string]$token } else { 'Bearer ' + [string]$token }
@@ -1930,7 +1967,7 @@ try {
         foreach ($f in $flowsToToggle) {
             $dn = [string]$f.DisplayName
             try {
-                $envSegment = ResolveEnvironment -OverrideId ([string]$f.EnvironmentName)
+                $envSegment = Resolve-FlowEnvironment ([string]$f.EnvironmentName)
                 $uri = ""https://$flowEndpoint/providers/Microsoft.ProcessSimple/environments/$envSegment/flows/$($f.FlowName)/$actionSegment`?api-version=2016-11-01""
                 Trace ""starting parallel POST $actionSegment for '$dn' flow=$($f.FlowName)""
                 $req = [System.Net.HttpWebRequest]::Create($uri)
@@ -1956,11 +1993,13 @@ try {
             } catch {
                 $ex = $_.Exception
                 if ($ex.InnerException) { $ex = $ex.InnerException }
-                Trace ""parallel POST $actionSegment failed for '$dn': $($ex.Message)""
-                $errorsByName[$dn] = $ex.Message
+                $errInfo = Read-HttpErrorDetail $ex
+                Trace ""parallel POST $actionSegment failed for '$dn': $($errInfo.Message)""
+                $errorsByName[$dn] = $errInfo.Message
+                if ($desiredEnabled -and $errInfo.IsConnectionError) { $connErrorsByName[$dn] = $true }
             }
         }
-        return $errorsByName
+        return [pscustomobject]@{ Errors = $errorsByName; ConnectionErrors = $connErrorsByName }
     }
 
     if ($verb -in @('Ensure-Flows-On', 'Disable-Flows-Batch', 'Enable-Flows-Batch')) {
@@ -2000,34 +2039,39 @@ try {
         if ($toToggle.Count -gt 0) {
             $namesLabel = (@($toToggle | ForEach-Object { ""'$($_.DisplayName)'"" }) -join ', ')
             Report ""Turning $namesLabel $targetLower...""
-            $toggleErrors = Invoke-FlowsToggleParallel $toToggle $desiredEnabled
+            $toggleResult = Invoke-FlowsToggleParallel $toToggle $desiredEnabled
+            $toggleErrors = $toggleResult.Errors
+            $toggleConnErrors = $toggleResult.ConnectionErrors
 
             # Verify all toggled flows in one environment scan first before
             # falling back to per-flow retries.
-            for ($vi = 0; $vi -lt 3; $vi++) {
-                $matched = @()
-                if ($targetEnvironmentId) {
-                    Scan-Env $targetEnvironmentId ""batch-post-toggle-verify[$vi]""
-                }
-                $allVerified = $true
-                foreach ($tf in $toToggle) {
-                    $dn = [string]$tf.DisplayName
-                    if ($toggleErrors.ContainsKey($dn)) { continue }
-                    $refreshed = $matched | Where-Object { $_.DisplayName -ieq $dn } | Select-Object -First 1
-                    $check = if ($refreshed) { Read-SnapshotEnabled $refreshed } else { Read-CurrentEnabled $tf }
-                    if (-not $check.Known) { $check = Read-CurrentEnabled $tf }
-                    if (-not ($check.Known -and ($check.Enabled -eq $desiredEnabled))) {
-                        $allVerified = $false
+            $toVerify = @($toToggle | Where-Object { -not $toggleErrors.ContainsKey([string]$_.DisplayName) })
+            if ($toVerify.Count -gt 0) {
+                for ($vi = 0; $vi -lt 3; $vi++) {
+                    $matched = @()
+                    if ($targetEnvironmentId) {
+                        Scan-Env $targetEnvironmentId ""batch-post-toggle-verify[$vi]""
                     }
+                    $allVerified = $true
+                    foreach ($tf in $toVerify) {
+                        $dn = [string]$tf.DisplayName
+                        $refreshed = $matched | Where-Object { $_.DisplayName -ieq $dn } | Select-Object -First 1
+                        $check = if ($refreshed) { Read-SnapshotEnabled $refreshed } else { Read-CurrentEnabled $tf }
+                        if (-not $check.Known) { $check = Read-CurrentEnabled $tf }
+                        if (-not ($check.Known -and ($check.Enabled -eq $desiredEnabled))) {
+                            $allVerified = $false
+                        }
+                    }
+                    if ($allVerified) { break }
+                    if ($vi -lt 2) { Start-Sleep -Seconds 3 }
                 }
-                if ($allVerified) { break }
-                if ($vi -lt 2) { Start-Sleep -Seconds 3 }
             }
 
             foreach ($tf in $toToggle) {
                 $dn = [string]$tf.DisplayName
                 if ($toggleErrors.ContainsKey($dn)) {
-                    $batchItemsByName[$dn] = [pscustomobject]@{ DisplayName=$dn; Outcome='OtherError'; State='Unknown'; Message=$toggleErrors[$dn]; FlowReference=(New-FlowReference $tf) }
+                    $errState = if ($toggleConnErrors.ContainsKey($dn)) { 'Off' } else { 'Unknown' }
+                    $batchItemsByName[$dn] = [pscustomobject]@{ DisplayName=$dn; Outcome='OtherError'; State=$errState; Message=$toggleErrors[$dn]; FlowReference=(New-FlowReference $tf) }
                     continue
                 }
                 $refreshed = $matched | Where-Object { $_.DisplayName -ieq $dn } | Select-Object -First 1
@@ -3622,11 +3666,46 @@ try {
                         $token = Get-JwtToken -Audience 'https://service.flow.microsoft.com/'
                     } catch {}
                 }
+                function Resolve-FlowEnvironment([string]$overrideId) {
+                    if (-not [string]::IsNullOrWhiteSpace($overrideId)) { return $overrideId }
+                    if ($global:currentSession -and $global:currentSession.selectedEnvironment) { return [string]$global:currentSession.selectedEnvironment }
+                    return '~default'
+                }
+                function Read-HttpErrorDetail($ex) {
+                    $detail = $ex.Message
+                    $statusCode = 0
+                    $errBody = ''
+                    if ($ex -is [System.Net.WebException] -and $ex.Response) {
+                        try {
+                            if ($ex.Response -is [System.Net.HttpWebResponse]) {
+                                $statusCode = [int]$ex.Response.StatusCode
+                            }
+                            $errStream = $ex.Response.GetResponseStream()
+                            if ($errStream) {
+                                $errReader = New-Object System.IO.StreamReader($errStream)
+                                try {
+                                    $errBody = $errReader.ReadToEnd()
+                                    if (-not [string]::IsNullOrWhiteSpace($errBody)) {
+                                        $detail = ""$detail ($errBody)""
+                                    }
+                                } finally { $errReader.Dispose() }
+                            }
+                        } catch {} finally {
+                            try { $ex.Response.Dispose() } catch {}
+                        }
+                    }
+                    $isConnErr = ($statusCode -eq 400) -and ($errBody -match 'Connection|Consent|OAuth|Authorization')
+                    return [pscustomobject]@{
+                        Message           = $detail
+                        IsConnectionError = $isConnErr
+                    }
+                }
                 $startErrors = @{}
+                $startConnErrors = @{}
                 if ($token) {
                     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
                     $authHeader = if ($token -like 'Bearer *') { [string]$token } else { 'Bearer ' + [string]$token }
-                    $envSegment = ResolveEnvironment -OverrideId $envId
+                    $envSegment = Resolve-FlowEnvironment $envId
                     $tasks = @()
                     foreach ($tf in $toStart) {
                         $dn = [string]$tf.DisplayName
@@ -3646,7 +3725,10 @@ try {
                             Trace ""in-process parallel POST start finished for '$($t.DisplayName)'""
                         } catch {
                             $ex = $_.Exception; if ($ex.InnerException) { $ex = $ex.InnerException }
-                            $startErrors[$t.DisplayName] = $ex.Message
+                            $errInfo = Read-HttpErrorDetail $ex
+                            Trace ""in-process parallel POST start failed for '$($t.DisplayName)': $($errInfo.Message)""
+                            $startErrors[$t.DisplayName] = $errInfo.Message
+                            if ($errInfo.IsConnectionError) { $startConnErrors[$t.DisplayName] = $true }
                         }
                     }
                 } else {
@@ -3656,25 +3738,28 @@ try {
                     }
                 }
 
-                for ($vi = 0; $vi -lt 3; $vi++) {
-                    $envFlows = @(Get-Flow -EnvironmentName $envId -ErrorAction SilentlyContinue)
-                    $allOn = $true
-                    foreach ($tf in $toStart) {
-                        $dn = [string]$tf.DisplayName
-                        if ($startErrors.ContainsKey($dn)) { continue }
-                        $rf = $envFlows | Where-Object { [string]$_.DisplayName -ieq $dn } | Select-Object -First 1
-                        $st = Read-BulkFlowState $rf
-                        if (-not ($st.Known -and $st.Enabled)) { $allOn = $false }
+                $toVerify = @($toStart | Where-Object { -not $startErrors.ContainsKey([string]$_.DisplayName) })
+                if ($toVerify.Count -gt 0) {
+                    for ($vi = 0; $vi -lt 3; $vi++) {
+                        $envFlows = @(Get-Flow -EnvironmentName $envId -ErrorAction SilentlyContinue)
+                        $allOn = $true
+                        foreach ($tf in $toVerify) {
+                            $dn = [string]$tf.DisplayName
+                            $rf = $envFlows | Where-Object { [string]$_.DisplayName -ieq $dn } | Select-Object -First 1
+                            $st = Read-BulkFlowState $rf
+                            if (-not ($st.Known -and $st.Enabled)) { $allOn = $false }
+                        }
+                        if ($allOn) { break }
+                        if ($vi -lt 2) { Start-Sleep -Seconds 3 }
                     }
-                    if ($allOn) { break }
-                    if ($vi -lt 2) { Start-Sleep -Seconds 3 }
                 }
 
                 foreach ($tf in $toStart) {
                     $dn = [string]$tf.DisplayName
                     $refObj = [ordered]@{ EnvironmentName = [string]$envId; FlowName = [string]$tf.FlowName; DisplayName = $dn }
                     if ($startErrors.ContainsKey($dn)) {
-                        $byName[$dn] = [pscustomobject]@{ DisplayName=$dn; Outcome='OtherError'; State='Unknown'; Message=$startErrors[$dn]; FlowReference=$refObj }
+                        $errState = if ($startConnErrors.ContainsKey($dn)) { 'Off' } else { 'Unknown' }
+                        $byName[$dn] = [pscustomobject]@{ DisplayName=$dn; Outcome='OtherError'; State=$errState; Message=$startErrors[$dn]; FlowReference=$refObj }
                         continue
                     }
                     $rf = $envFlows | Where-Object { [string]$_.DisplayName -ieq $dn } | Select-Object -First 1
